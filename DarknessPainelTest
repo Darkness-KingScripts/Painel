@@ -1298,8 +1298,10 @@ local function makeDraggable(handle, target, onClick, clamp, lockId)
 	handle.InputBegan:Connect(function(i)
 		if isPointer(i) then
 			local underPointer = UIS:GetGuiObjectsAtPosition(i.Position.X, i.Position.Y)
-			if underPointer[1] and string.sub(underPointer[1].Name, 1, 13) == "PositionLock_" then
-				return
+			for _, obj in ipairs(underPointer) do
+				if string.sub(obj.Name, 1, 13) == "PositionLock_" then
+					return
+				end
 			end
 			dragging, moved = true, false
 			startInput, startPos = i.Position, target.Position
@@ -1982,10 +1984,18 @@ local OrbInner = new("Frame", {
 }, Orb)
 round(OrbInner)
 accentGradient(OrbInner, true)
-new("TextLabel", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(1, 1),
-	BackgroundTransparency = 1, Text = "D", Font = Enum.Font.GothamBlack, TextSize = 26, TextColor3 = Color3.new(1, 1, 1),
+new("ImageLabel", {
+	Name = "DenjiIcon",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromScale(0.88, 0.88),
+	BackgroundTransparency = 1,
+	Image = "rbxassetid://8636455215",
+	ScaleType = Enum.ScaleType.Crop,
+	ZIndex = 7,
 }, Orb)
+local OrbImage = Orb:FindFirstChild("DenjiIcon")
+new("UICorner", { CornerRadius = UDim.new(1, 0) }, OrbImage)
 local OrbScale = new("UIScale", { Scale = 1 }, Orb)
 
 ---------------------------------------------------------------------
