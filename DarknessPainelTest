@@ -13,6 +13,7 @@ local Lighting = game:GetService("Lighting")
 local Workspace = game:GetService("Workspace")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
 
 local LocalPlayer = Players.LocalPlayer
 local isMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
@@ -1271,6 +1272,7 @@ end)
 -- DRAG (mouse + touch) com detecção de clique
 ---------------------------------------------------------------------
 local positionLocks = {}
+local lockButtons = {}
 local function makePositionLock(target, lockId)
 	local lockButton = new("TextButton", {
 		Name = "PositionLock_" .. lockId,
@@ -1282,6 +1284,7 @@ local function makePositionLock(target, lockId)
 	}, target)
 	corner(lockButton, 5)
 	stroke(lockButton, THEME.Accent, 1)
+	lockButtons[lockId] = lockButton
 	lockButton.MouseButton1Click:Connect(function()
 		positionLocks[lockId] = not positionLocks[lockId]
 		lockButton.Text = positionLocks[lockId] and "L" or "U"
@@ -1293,54 +1296,103 @@ local function makePositionLock(target, lockId)
 	return lockButton
 end
 
-local function makeDraggable(handle, target, onClick, clamp, lockId)
-	local dragging, moved, startInput, startPos = false, false, nil, nil
-	handle.InputBegan:Connect(function(i)
-		if isPointer(i) then
-			local underPointer = UIS:GetGuiObjectsAtPosition(i.Position.X, i.Position.Y)
-			for _, obj in ipairs(underPointer) do
-				if string.sub(obj.Name, 1, 13) == "PositionLock_" then
-					return
-				end
-			end
-			dragging, moved = true, false
-			startInput, startPos = i.Position, target.Position
-			i.Changed:Connect(function()
-				if i.UserInputState == Enum.UserInputState.End then
-					dragging = false
-					if not moved and onClick then
-						onClick()
-					end
-				end
-			end)
+-- true se o ponteiro está em cima do botão de trava deste alvo (cobre o inset do topo)
+local function pointerOnLock(lockId, pos)
+	local lb = lockId and lockButtons[lockId]
+	if not lb or not lb.Parent then
+		return false
+	end
+	local ap, as = lb.AbsolutePosition, lb.AbsoluteSize
+	local inset = GuiService:GetGuiInset().Y
+	for _, y in ipairs({ pos.Y, pos.Y + inset }) do
+		if pos.X >= ap.X and pos.X <= ap.X + as.X and y >= ap.Y and y <= ap.Y + as.Y then
+			return true
 		end
-	end)
-	connect(UIS.InputChanged, function(i)
-		if dragging and isMove(i) then
-			local d = i.Position - startInput
-			if d.Magnitude > 6 then
-				moved = true
+	end
+	return false
+end
+
+local function makeDraggable(handle, target, onClick, clamp, lockId)
+	local dragging, moved = false, false
+	local startObj, startType, startPointer, startPos = nil, nil, nil, nil
+
+	-- encerra o arrasto; se não moveu, conta como clique
+	local function finish(allowClick)
+		if not dragging then
+			return
+		end
+		dragging = false
+		local wasMoved = moved
+		startObj = nil
+		if allowClick and not wasMoved and onClick then
+			local ok, err = pcall(onClick)
+			if not ok then
+				warn("[DarknessHub] erro no clique: " .. tostring(err))
 			end
-			if moved and not (lockId and positionLocks[lockId]) then
-				target.Position = UDim2.new(
-					startPos.X.Scale, startPos.X.Offset + d.X,
-					startPos.Y.Scale, startPos.Y.Offset + d.Y
-				)
-				if clamp == "center" then
-					-- janela: só garante que o centro continue dentro da tela
-					local vp = cam().ViewportSize
-					local ap, as = target.AbsolutePosition, target.AbsoluteSize
-					local cx = ap.X + as.X / 2
-					local cy = ap.Y + as.Y / 2
-					local nx = math.clamp(cx, vp.X * 0.12, vp.X * 0.88)
-					local ny = math.clamp(cy, vp.Y * 0.12, vp.Y * 0.88)
-					if nx ~= cx or ny ~= cy then
-						local p2 = target.Position
-						target.Position = UDim2.new(p2.X.Scale, p2.X.Offset + (nx - cx), p2.Y.Scale, p2.Y.Offset + (ny - cy))
-					end
-				elseif clamp then
-					clampToScreen(target)
+		end
+	end
+
+	handle.InputBegan:Connect(function(i)
+		if not isPointer(i) or dragging then
+			return
+		end
+		if pointerOnLock(lockId, i.Position) then
+			return
+		end
+		dragging, moved = true, false
+		startObj, startType = i, i.UserInputType
+		startPointer, startPos = Vector2.new(i.Position.X, i.Position.Y), target.Position
+	end)
+
+	-- fim do arrasto: não depende de i.Changed (que falha em vários executores)
+	connect(UIS.InputEnded, function(i)
+		if not dragging or not isPointer(i) then
+			return
+		end
+		if i.UserInputType ~= startType then
+			return
+		end
+		if startType == Enum.UserInputType.Touch and i ~= startObj then
+			return
+		end
+		finish(true)
+	end)
+
+	connect(UIS.InputChanged, function(i)
+		if not dragging or not isMove(i) then
+			return
+		end
+		if i.UserInputType == Enum.UserInputType.Touch and i ~= startObj then
+			return
+		end
+		-- release perdido (mouse solto fora da janela etc.)
+		if startType == Enum.UserInputType.MouseButton1 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+			finish(false)
+			return
+		end
+		local d = Vector2.new(i.Position.X, i.Position.Y) - startPointer
+		if d.Magnitude > 6 then
+			moved = true
+		end
+		if moved and not (lockId and positionLocks[lockId]) then
+			target.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y
+			)
+			if clamp == "center" then
+				-- janela: só garante que o centro continue dentro da tela
+				local vp = cam().ViewportSize
+				local ap, as = target.AbsolutePosition, target.AbsoluteSize
+				local cx = ap.X + as.X / 2
+				local cy = ap.Y + as.Y / 2
+				local nx = math.clamp(cx, vp.X * 0.12, vp.X * 0.88)
+				local ny = math.clamp(cy, vp.Y * 0.12, vp.Y * 0.88)
+				if nx ~= cx or ny ~= cy then
+					local p2 = target.Position
+					target.Position = UDim2.new(p2.X.Scale, p2.X.Offset + (nx - cx), p2.Y.Scale, p2.Y.Offset + (ny - cy))
 				end
+			elseif clamp then
+				clampToScreen(target)
 			end
 		end
 	end)
@@ -1704,28 +1756,41 @@ local function addSlider(page, text, id, min, max, default, decimals, cb)
 		cb(v)
 	end
 
-	local dragging = false
+	local dragging, dragType, dragObj = false, nil, nil
+	local function stopDrag()
+		dragging, dragType, dragObj = false, nil, nil
+		page.ScrollingEnabled = true
+	end
 	local function setFromX(x)
 		local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
 		local m = 10 ^ decimals
 		apply(math.floor((min + (max - min) * a) * m + 0.5) / m)
 	end
 	hit.InputBegan:Connect(function(i)
-		if isPointer(i) then
-			dragging = true
+		if isPointer(i) and not dragging then
+			dragging, dragType, dragObj = true, i.UserInputType, i
 			page.ScrollingEnabled = false
 			setFromX(i.Position.X)
 		end
 	end)
 	connect(UIS.InputChanged, function(i)
-		if dragging and isMove(i) then
-			setFromX(i.Position.X)
+		if not dragging or not isMove(i) then
+			return
 		end
+		if i.UserInputType == Enum.UserInputType.Touch and i ~= dragObj then
+			return
+		end
+		if dragType == Enum.UserInputType.MouseButton1 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+			stopDrag()
+			return
+		end
+		setFromX(i.Position.X)
 	end)
 	connect(UIS.InputEnded, function(i)
-		if dragging and isPointer(i) then
-			dragging = false
-			page.ScrollingEnabled = true
+		if dragging and isPointer(i) and i.UserInputType == dragType then
+			if dragType ~= Enum.UserInputType.Touch or i == dragObj then
+				stopDrag()
+			end
 		end
 	end)
 	if id then
@@ -1906,7 +1971,7 @@ for idx, a in ipairs(ACTIONS) do
 		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = a.short, Font = Enum.Font.GothamBlack,
 		TextSize = 11, TextColor3 = THEME.Text,
 	}, b)
- 	makeDraggable(b, b, function()
+	makeDraggable(b, b, function()
 		local c = Ctl[a.id]
 		if c then
 			c.set(not c.get())
@@ -2002,16 +2067,26 @@ local OrbScale = new("UIScale", { Scale = 1 }, Orb)
 -- ABRIR / FECHAR + ATALHOS
 ---------------------------------------------------------------------
 local open = true
+local openToken = 0
+local scaleTween = nil
 local function setOpen(v)
-	open = v
-	if v then
+	open = v and true or false
+	openToken += 1
+	local token = openToken
+	if scaleTween then
+		pcall(function() scaleTween:Cancel() end)
+		scaleTween = nil
+	end
+	if open then
 		Window.Visible = true
 		WScale.Scale = 0.01
-		tween(WScale, 0.25, { Scale = calcScale() }, Enum.EasingStyle.Back)
+		scaleTween = TweenService:Create(WScale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = calcScale() })
+		scaleTween:Play()
 	else
-		tween(WScale, 0.15, { Scale = 0.01 })
-		task.delay(0.16, function()
-			if not open then
+		scaleTween = TweenService:Create(WScale, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 0.01 })
+		scaleTween:Play()
+		task.delay(0.17, function()
+			if token == openToken and not open then
 				Window.Visible = false
 			end
 		end)
