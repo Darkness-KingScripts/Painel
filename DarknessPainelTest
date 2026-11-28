@@ -140,7 +140,17 @@ local function stroke(o, color, thick)
 	}, o)
 end
 
+local Anim = { on = true } -- animações ligadas/desligadas (CONFIG)
+local UiMul = { v = 1 } -- multiplicador do tamanho da interface (CONFIG)
+local Panic = { on = false } -- esconder tudo
+
 local function tween(o, t, props, style, dir)
+	if not Anim.on then
+		for k, v in pairs(props) do
+			pcall(function() o[k] = v end)
+		end
+		return
+	end
 	TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props):Play()
 end
 
@@ -179,7 +189,7 @@ end
 
 local function calcScale()
 	local vp = cam().ViewportSize
-	return math.clamp(math.min(vp.X / 640, vp.Y / 420), 0.6, 1.15)
+	return math.clamp(math.min(vp.X / 640, vp.Y / 420), 0.6, 1.15) * UiMul.v
 end
 
 local function clampToScreen(obj)
@@ -204,7 +214,7 @@ end
 -- ESTADO
 ---------------------------------------------------------------------
 local S = {
-	Aim = { Enabled = false, Team = true, Wall = true, Part = "Head", Smooth = 0.3, NeedRMB = true },
+	Aim = { Enabled = false, Team = true, Wall = true, Part = "Head", Smooth = 0.3, NeedRMB = true, Sticky = true, Predict = 0.3 },
 	Fov = { Show = true, Radius = 120, Filled = false, Thickness = 2, Color = Color3.fromRGB(255, 100, 30) },
 	Esp = {
 		Enabled = false, Box = true, Life = true, Line = false, Skeleton = false, Player = true, Name = true,
@@ -229,8 +239,6 @@ local Ctl = {} -- controles registrados (usados por Config, atalhos e botões fl
 local suppress = false -- true enquanto carrega perfil (sem notificações)
 local F = {} -- funções dos recursos
 local notify -- definido mais abaixo
-local notificationHistory = {} -- histórico local de avisos e alterações
-local refreshHistoryUI -- atualizado quando a aba INFO já estiver criada
 
 -- Isolamento de erros: uma falha em um módulo não derruba o resto do hub
 local errorLog, reported = {}, {}
@@ -246,8 +254,12 @@ local function report(name, err)
 		pcall(notify, "Erro: " .. name, string.sub(msg, 1, 80), "error", 7)
 	end
 end
+local perfMs = {} -- média móvel (ms) de cada módulo, usada na aba INFO
 local function safe(name, fn, ...)
+	local t0 = os.clock()
 	local ok, err = pcall(fn, ...)
+	local ms = (os.clock() - t0) * 1000
+	perfMs[name] = (perfMs[name] or ms) * 0.9 + ms * 0.1
 	if not ok then
 		report(name, err)
 	end
@@ -357,18 +369,6 @@ do
 		kind = kind or "info"
 		if S.Notify == false and (kind == "on" or kind == "off") then
 			return
-		end
-		table.insert(notificationHistory, 1, {
-			time = os.date("%H:%M:%S"),
-			title = tostring(title or "DarknessHub"),
-			message = tostring(msg or ""),
-			kind = kind,
-		})
-		while #notificationHistory > 30 do
-			table.remove(notificationHistory)
-		end
-		if refreshHistoryUI then
-			task.defer(refreshHistoryUI)
 		end
 		dur = dur or 2.6
 		seq += 1
@@ -519,7 +519,7 @@ F.getClosest = function()
 		if p ~= LocalPlayer and (not S.Aim.Team or not sameTeam(p)) then
 			local ch = p.Character
 			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-			local part = ch and ch:FindFirstChild(S.Aim.Part)
+			local part = ch and (ch:FindFirstChild(S.Aim.Part) or ch:FindFirstChild("HumanoidRootPart"))
 			if hum and hum.Health > 0 and part then
 				local pos, onScreen = c:WorldToViewportPoint(part.Position)
 				if onScreen then
@@ -1645,6 +1645,10 @@ end
 selectTab = function(name)
 	for n, t in pairs(Tabs) do
 		local on = n == name
+		if on and not t.page.Visible then
+			t.page.Position = Anim.on and UDim2.fromOffset(18, 0) or UDim2.fromOffset(0, 0)
+			tween(t.page, 0.24, { Position = UDim2.fromOffset(0, 0) }, Enum.EasingStyle.Quint)
+		end
 		t.page.Visible = on
 		tween(t.btn, 0.2, { BackgroundTransparency = on and 0.86 or 1 })
 		tween(t.bar, 0.2, { BackgroundTransparency = on and 0 or 1 })
@@ -1662,18 +1666,42 @@ local function rowFrame(page, height, interactive)
 	if interactive then
 		r.Text = ""
 		r.AutoButtonColor = false
-		r.MouseEnter:Connect(function() tween(r, 0.12, { BackgroundColor3 = THEME.CardHover }) end)
-		r.MouseLeave:Connect(function() tween(r, 0.12, { BackgroundColor3 = THEME.Card }) end)
+		local glow = new("UIStroke", {
+			Color = THEME.Accent, Thickness = 1, Transparency = 1,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}, r)
+		local press = new("UIScale", { Scale = 1 }, r)
+		r.MouseEnter:Connect(function()
+			tween(r, 0.12, { BackgroundColor3 = THEME.CardHover })
+			tween(glow, 0.12, { Transparency = 0.55 })
+		end)
+		r.MouseLeave:Connect(function()
+			tween(r, 0.12, { BackgroundColor3 = THEME.Card })
+			tween(glow, 0.12, { Transparency = 1 })
+			tween(press, 0.1, { Scale = 1 })
+		end)
+		r.MouseButton1Down:Connect(function()
+			tween(press, 0.08, { Scale = 0.97 })
+		end)
+		r.MouseButton1Up:Connect(function()
+			tween(press, 0.14, { Scale = 1 }, Enum.EasingStyle.Back)
+		end)
 	end
 	return r
 end
 
+local searchIndex = {} -- {row, text} de cada função (usado pela aba BUSCA)
+
 local function rowLabel(parent, text, color, size)
-	return new("TextLabel", {
+	local l = new("TextLabel", {
 		Size = size or UDim2.new(1, -70, 1, 0), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
 		Text = text, Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = color or THEME.Text,
 		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 	}, parent)
+	if not color and type(text) == "string" and parent.Parent and parent.Parent:IsA("ScrollingFrame") then
+		table.insert(searchIndex, { row = parent, text = text })
+	end
+	return l
 end
 
 local function addSection(page, text)
@@ -1684,23 +1712,33 @@ local function addSection(page, text)
 	}, page)
 end
 
+local toggleText = {} -- id -> texto (usado pela aba FAVORITOS)
+
 local function addToggle(page, text, id, default, cb)
+	local favable = id ~= nil and string.sub(id, 1, 6) ~= "float."
 	local row = rowFrame(page, 38, true)
-	rowLabel(row, text)
+	local lbl = rowLabel(row, text, nil, UDim2.new(1, favable and -96 or -70, 1, 0))
 	local sw = new("Frame", {
 		Size = UDim2.fromOffset(40, 20), Position = UDim2.new(1, -52, 0.5, -10),
 		BackgroundColor3 = THEME.Off, BorderSizePixel = 0,
 	}, row)
 	round(sw)
+	local glow = new("UIStroke", {
+		Color = THEME.Accent, Thickness = 1.5, Transparency = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, sw)
 	local knob = new("Frame", {
 		Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 3),
 		BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
 	}, sw)
 	round(knob)
-	local state = default
+	local state = default and true or false
+	local dim = Color3.fromRGB(188, 178, 172)
 	local function render()
-		tween(knob, 0.15, { Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3) })
-		tween(sw, 0.15, { BackgroundColor3 = state and THEME.Accent or THEME.Off })
+		tween(knob, 0.2, { Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3) }, Enum.EasingStyle.Back)
+		tween(sw, 0.18, { BackgroundColor3 = state and THEME.Accent or THEME.Off })
+		tween(glow, 0.18, { Transparency = state and 0.35 or 1 })
+		tween(lbl, 0.18, { TextColor3 = state and THEME.Text or dim })
 	end
 	render()
 	local function set(v, silent)
@@ -1716,6 +1754,31 @@ local function addToggle(page, text, id, default, cb)
 	end)
 	if id then
 		Ctl[id] = { get = function() return state end, set = set }
+	end
+
+	-- estrela de favorito
+	if favable then
+		toggleText[id] = text
+		local favOn = false
+		local star = new("TextButton", {
+			Size = UDim2.fromOffset(22, 22), Position = UDim2.new(1, -82, 0.5, -11), BackgroundTransparency = 1,
+			Text = "☆", Font = Enum.Font.GothamBold, TextSize = 17, TextColor3 = THEME.Sub, AutoButtonColor = false,
+		}, row)
+		local function setFav(v)
+			favOn = v and true or false
+			star.Text = favOn and "★" or "☆"
+			star.TextColor3 = favOn and THEME.Accent or THEME.Sub
+			if F.refreshFavs then
+				F.refreshFavs()
+			end
+		end
+		star.MouseButton1Click:Connect(function()
+			setFav(not favOn)
+			if not suppress and notify then
+				notify(text, favOn and "Fixado nos favoritos" or "Removido dos favoritos", "info", 1.6)
+			end
+		end)
+		Ctl["fav." .. id] = { get = function() return favOn end, set = setFav }
 	end
 end
 
@@ -2079,10 +2142,14 @@ local function setOpen(v)
 	end
 	if open then
 		Window.Visible = true
-		WScale.Scale = 0.01
-		scaleTween = TweenService:Create(WScale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = calcScale() })
-		scaleTween:Play()
-	else
+		if Anim.on then
+			WScale.Scale = 0.01
+			scaleTween = TweenService:Create(WScale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = calcScale() })
+			scaleTween:Play()
+		else
+			WScale.Scale = calcScale()
+		end
+	elseif Anim.on then
 		scaleTween = TweenService:Create(WScale, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 0.01 })
 		scaleTween:Play()
 		task.delay(0.17, function()
@@ -2090,6 +2157,8 @@ local function setOpen(v)
 				Window.Visible = false
 			end
 		end)
+	else
+		Window.Visible = false
 	end
 end
 
@@ -2123,8 +2192,14 @@ connect(UIS.InputBegan, function(i, gp)
 	if gp then
 		return
 	end
+	if S.Keys.panic and S.Keys.panic == i.KeyCode.Name and F.panic then
+		F.panic(not Panic.on)
+		return
+	end
 	if i.KeyCode == Enum.KeyCode.RightShift then
-		setOpen(not open)
+		if not Panic.on then
+			setOpen(not open)
+		end
 		return
 	end
 	for _, a in ipairs(ACTIONS) do
@@ -2268,23 +2343,99 @@ local function frameFov()
 	end
 end
 
-local function frameAim()
-	if S.Aim.Enabled then
-		local aiming = isMobile or not S.Aim.NeedRMB or UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
-		if aiming then
-			local part = F.getClosest()
-			if part then
-				local c = cam()
-				c.CFrame = c.CFrame:Lerp(CFrame.new(c.CFrame.Position, part.Position), math.clamp(S.Aim.Smooth, 0.02, 1))
+local aimState = { char = nil, lostAt = 0, point = nil }
+
+local function aimPartOf(ch)
+	return ch and (ch:FindFirstChild(S.Aim.Part) or ch:FindFirstChild("HumanoidRootPart"))
+end
+
+local function frameAim(dt)
+	dt = math.clamp(dt or 0.016, 0.001, 0.1)
+	if not S.Aim.Enabled then
+		aimState.char, aimState.point = nil, nil
+		return
+	end
+	local aiming = isMobile or not S.Aim.NeedRMB or UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+	if not aiming then
+		aimState.char, aimState.point = nil, nil
+		return
+	end
+	local c = cam()
+	local center = getCenter()
+	local part
+
+	-- 1) mantém o alvo travado (não troca de jogador quando ele pula/corre)
+	local ch = aimState.char
+	if S.Aim.Sticky and ch and ch.Parent then
+		local hum = ch:FindFirstChildOfClass("Humanoid")
+		local p = aimPartOf(ch)
+		if hum and hum.Health > 0 and p then
+			local sp, on = c:WorldToViewportPoint(p.Position)
+			local dist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+			if on and dist <= S.Fov.Radius * 1.8 then
+				if not S.Aim.Wall or isVisible(p, ch) then
+					aimState.lostAt = 0
+					part = p
+				else
+					-- perdeu a linha de visão por um instante (pulo, quina): espera um pouco antes de largar
+					if aimState.lostAt == 0 then
+						aimState.lostAt = tick()
+					end
+					if tick() - aimState.lostAt < 0.35 then
+						part = p
+					end
+				end
 			end
 		end
 	end
+
+	-- 2) sem alvo travado: escolhe o mais próximo do centro
+	if not part then
+		part = F.getClosest()
+		local newChar = part and part.Parent or nil
+		if newChar ~= aimState.char then
+			aimState.point = nil
+		end
+		aimState.char = newChar
+		aimState.lostAt = 0
+	end
+	if not part then
+		return
+	end
+
+	-- 3) ponto de mira filtrado: previsão só horizontal e Y mais suave (pulo não puxa a mira)
+	local vel = part.AssemblyLinearVelocity
+	local lead = Vector3.new(vel.X, 0, vel.Z) * math.clamp(S.Aim.Predict or 0, 0, 1) * 0.1
+	if lead.Magnitude > 6 then
+		lead = lead.Unit * 6
+	end
+	local target = part.Position + lead
+	local pt = aimState.point
+	if not pt or (pt - target).Magnitude > 40 then
+		pt = target
+	else
+		local kxz = 1 - math.exp(-dt * 40)
+		local ky = 1 - math.exp(-dt * 14)
+		pt = Vector3.new(
+			pt.X + (target.X - pt.X) * kxz,
+			pt.Y + (target.Y - pt.Y) * ky,
+			pt.Z + (target.Z - pt.Z) * kxz
+		)
+	end
+	aimState.point = pt
+
+	-- 4) suavidade independente de FPS
+	local alpha = 1 - (1 - math.clamp(S.Aim.Smooth, 0.02, 1)) ^ (dt * 60)
+	c.CFrame = c.CFrame:Lerp(CFrame.new(c.CFrame.Position, pt), math.clamp(alpha, 0, 1))
 end
 
 connect(RunService.RenderStepped, function(dt)
 	safe("interface", frameUI, dt)
+	if Panic.on then
+		return
+	end
 	safe("fov", frameFov)
-	safe("aim", frameAim)
+	safe("aim", frameAim, dt)
 	safe("esp", F.updateEsp)
 	safe("visual", F.applyVisual)
 	safe("radar", F.updateRadar)
@@ -2308,12 +2459,14 @@ addSection(pAim, "Aimbot")
 addToggle(pAim, "Ativar Aimbot", "aim.enabled", S.Aim.Enabled, function(v) S.Aim.Enabled = v end)
 addToggle(pAim, "Ignorar do meu time", "aim.team", S.Aim.Team, function(v) S.Aim.Team = v end)
 addToggle(pAim, "Checar parede (Wall Check)", "aim.wall", S.Aim.Wall, function(v) S.Aim.Wall = v end)
+addToggle(pAim, "Travar no alvo (anti-troca)", "aim.sticky", S.Aim.Sticky, function(v) S.Aim.Sticky = v end)
 if not isMobile then
 	addToggle(pAim, "Só mirar segurando botão direito", "aim.rmb", S.Aim.NeedRMB, function(v) S.Aim.NeedRMB = v end)
 end
 addSection(pAim, "Ajustes")
 addCycle(pAim, "Mirar em", "aim.part", { "Head", "HumanoidRootPart" }, S.Aim.Part, function(v) S.Aim.Part = v end)
 addSlider(pAim, "Suavidade (1 = instantâneo)", "aim.smooth", 0.05, 1, S.Aim.Smooth, 2, function(v) S.Aim.Smooth = v end)
+addSlider(pAim, "Previsão de movimento", "aim.predict", 0, 1, S.Aim.Predict, 2, function(v) S.Aim.Predict = v end)
 end)
 
 ---------------------------------------------------------------------
@@ -2617,10 +2770,30 @@ local function decodeValue(v)
 	return v
 end
 
+local function serUDim(u)
+	return { u.X.Scale, u.X.Offset, u.Y.Scale, u.Y.Offset }
+end
+local function desUDim(t)
+	if type(t) == "table" and #t == 4 then
+		return UDim2.new(t[1], t[2], t[3], t[4])
+	end
+	return nil
+end
+local function posTargets()
+	local t = { orb = Orb, radar = Radar, watermark = Watermark, window = Window }
+	for id, b in pairs(floats) do
+		t["float_" .. id] = b
+	end
+	return t
+end
+
 local function capture()
-	local data = { v = 3, ctl = {}, waypoints = S.Waypoints }
+	local data = { v = 4, ctl = {}, waypoints = S.Waypoints, pos = {} }
 	for id, c in pairs(Ctl) do
 		data.ctl[id] = encodeValue(c.get())
+	end
+	for k, o in pairs(posTargets()) do
+		data.pos[k] = serUDim(o.Position)
 	end
 	return data
 end
@@ -2639,8 +2812,17 @@ local function applyConfig(data)
 			F.refreshWaypoints()
 		end
 	end
+	if type(data.pos) == "table" then
+		for k, o in pairs(posTargets()) do
+			local pos = desUDim(data.pos[k])
+			if pos then
+				o.Position = pos
+			end
+		end
+	end
 	suppress = false
 end
+F.capture, F.applyConfig = capture, applyConfig
 
 local function profilePath(n)
 	return "DarknessHub/Perfil_" .. n .. ".json"
@@ -2705,6 +2887,203 @@ addButton(pCfg, "Resetar tudo", function()
 		notify("Config", "Tudo voltou ao padrão", "off")
 	end
 end)
+
+---------------- perfis nomeados ----------------
+addSection(pCfg, "Perfis nomeados")
+local NAMED_DIR = "DarknessHub/Nomeados"
+local namedMem, namedSel = {}, nil
+local nameBox = addTextBox(pCfg, "Nome do perfil (ex: Legit)")
+
+local function cleanName(t)
+	t = tostring(t or "")
+	t = t:gsub("[^%w_%- ]", "")
+	t = t:gsub("^%s+", "")
+	t = t:gsub("%s+$", "")
+	return string.sub(t, 1, 24)
+end
+local function namedFile(n)
+	return NAMED_DIR .. "/" .. n .. ".json"
+end
+local function listNamed()
+	local names, seen = {}, {}
+	if typeof(listfiles) == "function" and FS.isfolder and FS.isfolder(NAMED_DIR) then
+		local ok, files = pcall(listfiles, NAMED_DIR)
+		if ok and type(files) == "table" then
+			for _, f in ipairs(files) do
+				local n = tostring(f):match("([^/\\]+)%.json$")
+				if n and not seen[n] then
+					seen[n] = true
+					table.insert(names, n)
+				end
+			end
+		end
+	end
+	for n in pairs(namedMem) do
+		if not seen[n] then
+			seen[n] = true
+			table.insert(names, n)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+local namedRow = rowFrame(pCfg, 38, true)
+rowLabel(namedRow, "Perfil salvo", nil, UDim2.new(0.4, -12, 1, 0))
+local namedVal = new("TextLabel", {
+	Size = UDim2.new(0.6, -14, 1, 0), Position = UDim2.new(0.4, 0, 0, 0), BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = THEME.Accent, TextXAlignment = Enum.TextXAlignment.Right,
+	TextTruncate = Enum.TextTruncate.AtEnd, Text = "[ nenhum ]",
+}, namedRow)
+local function renderNamed()
+	namedVal.Text = namedSel and ("< " .. namedSel .. " >") or "[ nenhum ]"
+end
+namedRow.MouseButton1Click:Connect(function()
+	local names = listNamed()
+	if #names == 0 then
+		namedSel = nil
+	else
+		local idx = table.find(names, namedSel) or 0
+namedSel = names[idx % #names + 1]
+	end
+	renderNamed()
+end)
+
+addButton(pCfg, "Salvar com esse nome", function()
+	local n = cleanName(nameBox.Text)
+	if n == "" then
+		notify("Perfis", "Digite um nome primeiro", "error")
+		return
+	end
+	local okEnc, json = pcall(function()
+		return HttpService:JSONEncode(capture())
+	end)
+	if not okEnc then
+		notify("Perfis", "Erro ao salvar", "error")
+		return
+	end
+	local wrote = false
+	if FS.write then
+		wrote = pcall(function()
+			if FS.mkdir and FS.isfolder then
+				if not FS.isfolder("DarknessHub") then FS.mkdir("DarknessHub") end
+				if not FS.isfolder(NAMED_DIR) then FS.mkdir(NAMED_DIR) end
+			end
+			FS.write(namedFile(n), json)
+		end)
+	end
+	if not wrote then
+		namedMem[n] = json
+	end
+	namedSel = n
+	renderNamed()
+	notify("Perfil " .. n, wrote and "Salvo no arquivo" or "Salvo só na memória", wrote and "on" or "warn")
+end)
+addButton(pCfg, "Carregar perfil salvo", function()
+	if not namedSel then
+		notify("Perfis", "Toque em \"Perfil salvo\" para escolher", "warn")
+		return
+	end
+	local json = namedMem[namedSel]
+	if FS.read and FS.isfile and FS.isfile(namedFile(namedSel)) then
+		local ok, r = pcall(FS.read, namedFile(namedSel))
+		if ok then json = r end
+	end
+	if not json then
+		notify("Perfis", "Perfil não encontrado", "error")
+		return
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(json)
+	end)
+	if ok and type(data) == "table" then
+		applyConfig(data)
+		notify("Perfil " .. namedSel, "Carregado", "on")
+	else
+		notify("Perfis", "Arquivo inválido", "error")
+	end
+end)
+addButton(pCfg, "Apagar perfil salvo", function()
+	if not namedSel then
+		return
+	end
+	namedMem[namedSel] = nil
+	if typeof(delfile) == "function" and FS.isfile and FS.isfile(namedFile(namedSel)) then
+		pcall(delfile, namedFile(namedSel))
+	end
+	notify("Perfil " .. namedSel, "Apagado", "off")
+	namedSel = nil
+	renderNamed()
+end)
+
+---------------- auto-save ----------------
+addSection(pCfg, "Auto-save")
+local AUTO_PATH = "DarknessHub/Auto.json"
+local function writeAuto()
+	local c = Ctl["ui.autosave"]
+	if not (FS.write and c and c.get()) then
+		return
+	end
+	pcall(function()
+		if FS.mkdir and FS.isfolder and not FS.isfolder("DarknessHub") then
+			FS.mkdir("DarknessHub")
+		end
+		FS.write(AUTO_PATH, HttpService:JSONEncode(capture()))
+	end)
+end
+addToggle(pCfg, "Auto-salvar e carregar ao abrir", "ui.autosave", false, function(v)
+	if v and not suppress then
+		task.defer(writeAuto)
+	end
+end)
+if not FS.write then
+	addInfo(pCfg, "Aviso", "Executor sem writefile")
+end
+task.spawn(function()
+	while Gui.Parent do
+		task.wait(30)
+		writeAuto()
+	end
+end)
+
+---------------- aparência ----------------
+addSection(pCfg, "Aparência")
+addSlider(pCfg, "Transparência da janela", "ui.alpha", 0, 60, 0, 0, function(v)
+	Window.BackgroundTransparency = v / 100
+	Side.BackgroundTransparency = v / 100
+	for _, c in ipairs(Side:GetChildren()) do
+		if c:IsA("Frame") and c.BackgroundColor3 == THEME.Side then
+			c.BackgroundTransparency = v / 100
+		end
+	end
+end)
+addSlider(pCfg, "Tamanho da interface", "ui.scale", 70, 130, 100, 0, function(v)
+	UiMul.v = v / 100
+	if open then
+		WScale.Scale = calcScale()
+	end
+	WmScale.Scale = math.clamp(calcScale(), 0.75, 1)
+end)
+addToggle(pCfg, "Animações", "ui.anim", true, function(v)
+	Anim.on = v
+end)
+
+---------------- privacidade ----------------
+addSection(pCfg, "Privacidade")
+addToggle(pCfg, "Modo streamer (nomes genéricos)", "ui.streamer", false, function(v)
+	if F.streamer then F.streamer(v) end
+end)
+addButton(pCfg, "Esconder tudo (panic)", function()
+	if F.panic then F.panic(true) end
+end)
+if not isMobile then
+	addKeyBind(pCfg, "Tecla do panic", "panic")
+	if Ctl["key.panic"] then
+		Ctl["key.panic"].set("End")
+	end
+else
+	addInfo(pCfg, "Voltar do panic", "4 toques no canto sup. direito")
+end
 
 addSection(pCfg, "Personality System")
 addCycle(pCfg, "Edição / personalidade", "theme", THEME_NAMES, "Chainsaw Man", function(v) F.applyTheme(v) end)
@@ -2810,43 +3189,478 @@ if #errorLog > 0 then
 		rowLabel(rowFrame(pInfo, 38), errorLog[i], Color3.fromRGB(255, 120, 120), UDim2.new(1, -24, 1, 0))
 	end
 end
-addSection(pInfo, "Histórico de atividades")
-local historyContainer = new("Frame", {
-	LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 0),
-	AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
-}, pInfo)
-new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, historyContainer)
-local historyRows = {}
-refreshHistoryUI = function()
-	for _, item in ipairs(historyRows) do
-		if item.Parent then item:Destroy() end
-	end
-	table.clear(historyRows)
-	for i = 1, math.min(#notificationHistory, 8) do
-		local entry = notificationHistory[i]
-		local row = rowFrame(historyContainer, 34)
-		rowLabel(row, entry.time .. "  " .. entry.title .. " — " .. entry.message, THEME.Sub, UDim2.new(1, -20, 1, 0))
-		table.insert(historyRows, row)
-	end
+addSection(pInfo, "Desempenho")
+local Stats = game:GetService("Stats")
+local function liveRow(leftText)
+	local row = rowFrame(pInfo, 34)
+	local l = rowLabel(row, leftText, THEME.Sub, UDim2.new(0.55, 0, 1, 0))
+	local r = new("TextLabel", {
+		Size = UDim2.new(0.45, -14, 1, 0), Position = UDim2.new(0.55, 0, 0, 0), BackgroundTransparency = 1,
+		Text = "-", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = THEME.Text,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	}, row)
+	return l, r
 end
-refreshHistoryUI()
-addButton(pInfo, "Atualizar histórico", refreshHistoryUI)
-addButton(pInfo, "Limpar histórico", function()
-	table.clear(notificationHistory)
-	refreshHistoryUI()
-	notify("Histórico", "Histórico limpo", "off")
+local _, lFps = liveRow("FPS (atual / pior 5s)")
+local _, lMem = liveRow("Memória")
+local _, lPing = liveRow("Ping")
+local modL, modR = {}, {}
+for i = 1, 4 do
+	modL[i], modR[i] = liveRow("Módulo")
+end
+
+local curFps, worst, pastWorst, winT = 60, 0, 0, 0
+connect(RunService.RenderStepped, function(dt)
+	if dt > 0 then
+		curFps = curFps * 0.9 + (1 / dt) * 0.1
+	end
+	if dt > worst then
+		worst = dt
+	end
+	winT += dt
+	if winT >= 5 then
+		pastWorst, worst, winT = worst, 0, 0
+	end
+end)
+
+local frameModules = { interface = true, fov = true, aim = true, esp = true, visual = true, radar = true, crosshair = true, clamp = true, heartbeat = true }
+task.spawn(function()
+	while Gui.Parent do
+		task.wait(0.5)
+		if pInfo.Visible and Window.Visible then
+			local w = math.max(worst, pastWorst, 0.001)
+			lFps.Text = math.floor(curFps + 0.5) .. " / " .. math.floor(1 / w + 0.5)
+			local okM, mem = pcall(function() return Stats:GetTotalMemoryUsageMb() end)
+			lMem.Text = okM and (math.floor(mem + 0.5) .. " MB") or "-"
+			local okP, ping = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+			lPing.Text = okP and (math.floor(ping + 0.5) .. " ms") or "-"
+			local list = {}
+			for name, ms in pairs(perfMs) do
+				if frameModules[name] then
+					table.insert(list, { name = name, ms = ms })
+				end
+			end
+			table.sort(list, function(a, b) return a.ms > b.ms end)
+			for i = 1, 4 do
+				local e = list[i]
+				modL[i].Text = e and e.name or "-"
+				modR[i].Text = e and string.format("%.2f ms", e.ms) or "-"
+			end
+		end
+	end
 end)
 
 addSection(pInfo, "Créditos")
 addInfo(pInfo, "Made by:", "Darkness_Edits")
 addInfo(pInfo, "Inspired:", "MTH TEAM")
 addSection(pInfo, "Hub")
-addInfo(pInfo, "Versão:", "3.1")
+addInfo(pInfo, "Versão:", "4.1")
 addInfo(pInfo, "Plataforma:", "PC / Mobile")
 if not isMobile then
 	addInfo(pInfo, "Abrir/Fechar:", "RightShift")
 end
 addButton(pInfo, "Descarregar Hub", unload)
+end)
+
+---------------------------------------------------------------------
+-- V4: ORB COM ESTADO, HUD, ANTI-VOID, PANIC, STREAMER, BUSCA, AUTOLOAD
+---------------------------------------------------------------------
+-- Orb: anel pulsa e contador mostra quantos recursos estão ligados
+safe("OrbEstado", function()
+	local orbStroke = Orb:FindFirstChildOfClass("UIStroke")
+	local badge = new("Frame", {
+		AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, 5, 1, 5), Size = UDim2.fromOffset(22, 22),
+		BackgroundColor3 = THEME.Accent, BorderSizePixel = 0, ZIndex = 9, Visible = false,
+	}, Orb)
+	round(badge)
+	stroke(badge, THEME.Bg, 2)
+	local badgeL = new("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "0", Font = Enum.Font.GothamBlack,
+		TextSize = 12, TextColor3 = Color3.new(1, 1, 1), ZIndex = 10,
+	}, badge)
+	local skip = { ["extra.antiafk"] = true, ["notify"] = true, ["theme"] = true }
+	local acc, active = 0, 0
+	connect(RunService.RenderStepped, function(dt)
+		acc += dt
+		if acc >= 0.3 then
+			acc = 0
+			local n = 0
+			for id, c in pairs(Ctl) do
+				if not skip[id] and string.sub(id, 1, 3) ~= "ui." and string.sub(id, 1, 6) ~= "float."
+					and string.sub(id, 1, 4) ~= "key." and string.sub(id, 1, 4) ~= "fav." and string.sub(id, 1, 7) ~= "studio." then
+					local ok, v = pcall(c.get)
+					if ok and v == true then
+						n += 1
+					end
+				end
+			end
+			active = n
+			badge.Visible = n > 0
+			badgeL.Text = tostring(n)
+		end
+		if orbStroke then
+			if active > 0 and Anim.on then
+				orbStroke.Thickness = 3 + (math.sin(tick() * 4) + 1) * 1.1
+			else
+				orbStroke.Thickness = 3
+			end
+		end
+	end)
+end)
+
+-- EXTRA 1: ping e jogadores no Watermark
+safe("HudPing", function()
+	local Stats = game:GetService("Stats")
+	local WmPing = new("TextLabel", {
+		LayoutOrder = 3, Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+		Text = "", Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = THEME.Sub,
+	}, Watermark)
+	local function pingMs()
+		local ok, v = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		if ok and type(v) == "number" then
+			return math.floor(v + 0.5)
+		end
+		return nil
+	end
+	task.spawn(function()
+		while Gui.Parent do
+			local ping = pingMs()
+			WmPing.Text = (ping and (ping .. "ms  ") or "") .. #Players:GetPlayers() .. "/" .. Players.MaxPlayers
+			task.wait(1)
+		end
+	end)
+end)
+
+-- EXTRA 2: Anti-Void (volta pro último chão seguro se cair no vazio)
+safe("AntiVoid", function()
+	local E = S.Extra
+	E.AntiVoid = false
+	local pageEx = Tabs.EXTRA and Tabs.EXTRA.page
+	if pageEx then
+		addSection(pageEx, "Segurança")
+		addToggle(pageEx, "Anti-Void (voltar se cair)", "extra.antivoid", false, function(v)
+			E.AntiVoid = v
+		end)
+	end
+	local lastSafe, acc = nil, 0
+	connect(RunService.Heartbeat, function(dt)
+		if not E.AntiVoid then
+			lastSafe = nil
+			return
+		end
+		acc += dt
+		if acc < 0.2 then
+			return
+		end
+		acc = 0
+		local root, hum = getRoot(), getHum()
+		if not root or not hum then
+			return
+		end
+		local voidY = Workspace.FallenPartsDestroyHeight + 60
+		if root.Position.Y <= voidY then
+			if lastSafe then
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.CFrame = lastSafe + Vector3.new(0, 4, 0)
+			end
+		elseif hum.FloorMaterial ~= Enum.Material.Air and hum.Health > 0 then
+			lastSafe = root.CFrame
+		end
+	end)
+end)
+
+-- Panic: some a interface e limpa o ESP. Volta pela tecla (PC) ou 4 toques no canto sup. direito.
+F.panic = function(on)
+	on = on and true or false
+	if on == Panic.on then
+		return
+	end
+	Panic.on = on
+	if on then
+		for p in pairs(espObjs) do
+			F.clearEsp(p)
+		end
+		Gui.Enabled = false
+	else
+		Gui.Enabled = true
+	end
+end
+
+do
+	local taps, tapT = 0, 0
+	connect(UIS.InputBegan, function(i)
+		if not Panic.on or not isPointer(i) then
+			return
+		end
+		local vp = cam().ViewportSize
+		if i.Position.X < vp.X - 120 or i.Position.Y > 150 then
+			return
+		end
+		if tick() - tapT > 2 then
+			taps = 0
+		end
+		tapT = tick()
+		taps += 1
+		if taps >= 4 then
+			taps = 0
+			F.panic(false)
+		end
+	end)
+end
+
+-- Modo streamer: troca nomes do hub por genéricos e esconde o Watermark
+do
+	local orig = {}
+	local map = {
+		["DARKNESS"] = "MENU", ["H  U  B"] = "", ["by Darkness_Edits"] = "", ["DarknessHub"] = "Overlay",
+		["Darkness_Edits"] = "-", ["MTH TEAM"] = "-",
+	}
+	F.streamer = function(on)
+		if on then
+			for _, root in ipairs({ Window, Watermark }) do
+				for _, o in ipairs(root:GetDescendants()) do
+					if o:IsA("TextLabel") and map[o.Text] ~= nil and orig[o] == nil then
+						orig[o] = o.Text
+						o.Text = map[o.Text]
+					end
+				end
+			end
+		else
+			for o, t in pairs(orig) do
+				if o.Parent then
+					o.Text = t
+				end
+				orig[o] = nil
+			end
+		end
+		Watermark.Visible = not on
+	end
+end
+
+-- Quick Actions: botão de panic
+do
+	local q = new("TextButton", {
+		LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = THEME.Accent2,
+		Text = "Esconder tudo (panic)", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = THEME.Text,
+		AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 46,
+	}, QuickPanel)
+	corner(q, 6)
+	q.MouseButton1Click:Connect(function()
+		QuickPanel.Visible = false
+		F.panic(true)
+	end)
+end
+
+-- Aba FAVORITOS: funções marcadas com ☆ ficam fixas aqui
+safe("Favoritos", function()
+	local pF = createTab("FAVORITOS", "⭐", -1)
+	local items = {}
+	local function rebuild()
+		for _, c in ipairs(pF:GetChildren()) do
+			if c:IsA("GuiObject") then
+				c:Destroy()
+			end
+		end
+		table.clear(items)
+		local ids = {}
+		for key, ctl in pairs(Ctl) do
+			if string.sub(key, 1, 4) == "fav." then
+				local ok, v = pcall(ctl.get)
+				if ok and v == true then
+					table.insert(ids, string.sub(key, 5))
+				end
+			end
+		end
+		table.sort(ids, function(a, b)
+			return (toggleText[a] or a) < (toggleText[b] or b)
+		end)
+		if #ids == 0 then
+			new("TextLabel", {
+				LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, TextWrapped = true,
+				Text = "Toque na ☆ de uma função para fixar ela aqui", Font = Enum.Font.Gotham, TextSize = 12,
+				TextColor3 = THEME.Sub,
+			}, pF)
+			return
+		end
+		for n, id in ipairs(ids) do
+			local r = rowFrame(pF, 38, true)
+			r.LayoutOrder = n
+			rowLabel(r, toggleText[id] or id, THEME.Text, UDim2.new(1, -80, 1, 0))
+			local pill = new("TextLabel", {
+				Size = UDim2.fromOffset(44, 22), Position = UDim2.new(1, -56, 0.5, -11), BackgroundColor3 = THEME.Off,
+				BorderSizePixel = 0, Text = "OFF", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = THEME.Text,
+			}, r)
+			corner(pill, 6)
+			r.MouseButton1Click:Connect(function()
+				local c = Ctl[id]
+				if c then
+					c.set(not c.get())
+				end
+			end)
+			table.insert(items, { id = id, pill = pill })
+		end
+	end
+	F.refreshFavs = rebuild
+	task.spawn(function()
+		while Gui.Parent do
+			task.wait(0.3)
+			if pF.Visible then
+				for _, it in ipairs(items) do
+					local c = Ctl[it.id]
+					local on = c and c.get()
+					it.pill.Text = on and "ON" or "OFF"
+					it.pill.BackgroundColor3 = on and THEME.Accent or THEME.Off
+				end
+			end
+		end
+	end)
+	rebuild()
+end)
+
+-- Compartilhar perfil: exporta/importa a config como texto
+safe("Compartilhar", function()
+	local pageC = Tabs.CONFIG and Tabs.CONFIG.page
+	if not pageC then
+		return
+	end
+	addSection(pageC, "Compartilhar perfil")
+	local box = addTextBox(pageC, "Código do perfil (exportar / importar)")
+	addButton(pageC, "Exportar perfil (copiar código)", function()
+		local ok, json = pcall(function()
+			return HttpService:JSONEncode(F.capture())
+		end)
+		if not ok then
+			notify("Perfil", "Erro ao gerar o código", "error")
+			return
+		end
+		local code = "DH4|" .. json
+		box.Text = code
+		local clip = (typeof(setclipboard) == "function" and setclipboard)
+			or (typeof(toclipboard) == "function" and toclipboard) or nil
+		if clip and pcall(clip, code) then
+			notify("Perfil", "Código copiado", "on")
+		else
+			notify("Perfil", "Código no campo acima: copie de lá", "warn", 3.5)
+		end
+	end)
+	addButton(pageC, "Importar código colado", function()
+		local code = tostring(box.Text or "")
+		code = code:gsub("^%s+", ""):gsub("%s+$", "")
+		local json = code:match("^DH4|(.+)$")
+		if not json then
+			notify("Perfil", "Código inválido", "error")
+			return
+		end
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(json)
+		end)
+		if ok and type(data) == "table" and type(data.ctl) == "table" then
+			F.applyConfig(data)
+			notify("Perfil", "Código importado", "on")
+		else
+			notify("Perfil", "Código corrompido", "error")
+		end
+	end)
+end)
+
+-- Aba BUSCA: acha qualquer função, leva até ela e dá um flash
+safe("BUSCA", function()
+	local pS = createTab("BUSCA", "🔎", 0)
+	local box = addTextBox(pS, "Buscar função (ex: fly, esp, fov)")
+	local results = new("Frame", {
+		LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	}, pS)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, results)
+
+	local function tabOf(row)
+		for n, t in pairs(Tabs) do
+			if t.page == row.Parent then
+				return n
+			end
+		end
+		return nil
+	end
+
+	local function goTo(entry, tabName)
+		selectTab(tabName)
+		local page = Tabs[tabName].page
+		task.defer(function()
+			task.wait(0.06)
+			if not entry.row.Parent then
+				return
+			end
+			local sc = math.max(WScale.Scale, 0.01)
+			local y = (entry.row.AbsolutePosition.Y - page.AbsolutePosition.Y) / sc + page.CanvasPosition.Y - 8
+			page.CanvasPosition = Vector2.new(0, math.max(y, 0))
+			entry.row.BackgroundColor3 = THEME.Accent
+			tween(entry.row, 0.8, { BackgroundColor3 = THEME.Card })
+		end)
+	end
+
+	local function rebuild()
+		for _, c in ipairs(results:GetChildren()) do
+			if c:IsA("GuiObject") then
+				c:Destroy()
+			end
+		end
+		local q = string.lower(box.Text or "")
+		q = q:gsub("^%s+", ""):gsub("%s+$", "")
+		if q == "" then
+			local hint = new("TextLabel", {
+				LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
+				Text = "Digite o nome de uma função", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = THEME.Sub,
+			}, results)
+			return
+		end
+		local shown = 0
+		for _, entry in ipairs(searchIndex) do
+			if shown >= 10 then
+				break
+			end
+			if entry.row.Parent then
+				local tabName = tabOf(entry.row)
+				if tabName and (string.find(string.lower(entry.text), q, 1, true) or string.find(string.lower(tabName), q, 1, true)) then
+					shown += 1
+					local r = rowFrame(results, 36, true)
+					rowLabel(r, entry.text, THEME.Text, UDim2.new(0.62, -12, 1, 0))
+					new("TextLabel", {
+						Size = UDim2.new(0.38, -14, 1, 0), Position = UDim2.new(0.62, 0, 0, 0), BackgroundTransparency = 1,
+						Text = tabName, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = THEME.Accent,
+						TextXAlignment = Enum.TextXAlignment.Right,
+					}, r)
+					r.MouseButton1Click:Connect(function()
+						goTo(entry, tabName)
+					end)
+				end
+			end
+		end
+		if shown == 0 then
+			new("TextLabel", {
+				LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
+				Text = "Nada encontrado", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = THEME.Sub,
+			}, results)
+		end
+	end
+	box:GetPropertyChangedSignal("Text"):Connect(rebuild)
+	rebuild()
+end)
+
+-- EXTRA 3: auto-load (só carrega se o Auto-save estiver ligado no arquivo salvo)
+safe("AutoLoad", function()
+	if FS.read and FS.isfile and F.applyConfig and FS.isfile("DarknessHub/Auto.json") then
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(FS.read("DarknessHub/Auto.json"))
+		end)
+		if ok and type(data) == "table" and type(data.ctl) == "table" and data.ctl["ui.autosave"] == true then
+			F.applyConfig(data)
+			task.delay(1, function()
+				pcall(notify, "Auto-save", "Configuração anterior carregada", "on", 2.5)
+			end)
+		end
+	end
 end)
 
 ---------------------------------------------------------------------
